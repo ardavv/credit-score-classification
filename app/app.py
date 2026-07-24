@@ -49,7 +49,14 @@ with st.form("prediction_form"):
         total_emi_per_month = st.number_input("Total EMI per Month ($)", min_value=0.0, value=200.0)
         amount_invested_monthly = st.number_input("Amount Invested Monthly ($)", min_value=0.0, value=100.0)
         monthly_balance = st.number_input("Monthly Balance ($)", value=300.0)
-        credit_history_age = st.text_input("Credit History Age", value="10 Years and 5 Months")
+        
+        st.write("Credit History Age")
+        hist_col1, hist_col2 = st.columns(2)
+        with hist_col1:
+            ch_years = st.number_input("Years", min_value=0, max_value=50, value=10)
+        with hist_col2:
+            ch_months = st.number_input("Months", min_value=0, max_value=11, value=5)
+        credit_history_age = f"{ch_years} Years and {ch_months} Months"
         
     st.subheader("📋 Categorical Information")
     col4, col5 = st.columns(2)
