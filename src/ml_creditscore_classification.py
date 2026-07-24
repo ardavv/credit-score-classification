@@ -128,10 +128,21 @@ df[target_col] = df[target_col].map(score_map)
 def parse_credit_history(x):
     if pd.isna(x):
         return np.nan
-    match = re.search(r'(\d+)\s*Years\s*and\s*(\d+)\s*Months', str(x), re.IGNORECASE)
-    if match:
-        return int(match.group(1)) * 12 + int(match.group(2))
-    return np.nan
+    x_str = str(x)
+    years = 0
+    months = 0
+    y_match = re.search(r'(\d+)\s*Years?', x_str, re.IGNORECASE)
+    m_match = re.search(r'(\d+)\s*Months?', x_str, re.IGNORECASE)
+    
+    if not y_match and not m_match:
+        return np.nan
+        
+    if y_match:
+        years = int(y_match.group(1))
+    if m_match:
+        months = int(m_match.group(1))
+        
+    return (years * 12) + months
 
 df['Credit_History_Age'] = df['Credit_History_Age'].apply(parse_credit_history)
 
@@ -181,6 +192,11 @@ df['Delay_from_due_date'] = df['Delay_from_due_date'].apply(lambda x: x if x >= 
 
 """# Split Data"""
 
+# Sort by Month to prevent future-data leakage during ffill
+month_dict = {'January':1, 'February':2, 'March':3, 'April':4, 'May':5, 'June':6, 'July':7, 'August':8}
+df['Month_Num'] = df['Month'].map(month_dict).fillna(0)
+df = df.sort_values(by=['Customer_ID', 'Month_Num']).reset_index(drop=True)
+
 # Kita menggunakan GroupShuffleSplit agar satu Customer_ID tidak terbelah ke train dan test
 splitter = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=42)
 
@@ -200,133 +216,121 @@ print(test_df[target_col].value_counts(normalize=True))
 print(f"Total baris Train: {train_df.shape}")
 print(f"Total baris Test: {test_df.shape}")
 
-"""# Imputasi"""
+"""# Preprocessing Khusus (Mencegah Data Leakage)"""
 
-def impute_intra_group(df):
-    df = df.copy()
-    # Mengisi NaN menggunakan data bulan sebelum/sesudahnya dari nasabah yang sama
-    df[num_cols + cat_cols] = df.groupby('Customer_ID')[num_cols + cat_cols].transform(lambda x: x.ffill())
-    return df
+from sklearn.base import BaseEstimator, TransformerMixin
 
-train_df = impute_intra_group(train_df)
-test_df = impute_intra_group(test_df)
+class CreditScoreDataWrangler(BaseEstimator, TransformerMixin):
+    def __init__(self, num_cols, cat_cols, drop_first=False, drop_vif_features=False):
+        self.num_cols = num_cols
+        self.cat_cols = cat_cols
+        self.drop_first = drop_first
+        self.drop_vif_features = drop_vif_features
+        self.global_medians_ = {}
+        self.global_modes_ = {}
+        self.capping_bounds_ = {}
+        self.trained_columns_ = None
+        
+    def fit(self, X, y=None):
+        X_fit = X.copy()
+        
+        # 1. Intra-group fill (Optimized using Cython ffill)
+        cols = self.num_cols + self.cat_cols
+        X_fit[cols] = X_fit.groupby('Customer_ID')[cols].ffill()
+        
+        # 2. Learn Fallback
+        self.global_medians_ = X_fit[self.num_cols].median()
+        self.global_modes_ = X_fit[self.cat_cols].mode().iloc[0]
+        X_fit[self.num_cols] = X_fit[self.num_cols].fillna(self.global_medians_)
+        X_fit[self.cat_cols] = X_fit[self.cat_cols].fillna(self.global_modes_)
+        
+        # 3. Engineer Features
+        X_fit = self._engineer_features(X_fit)
+        
+        # 4. Learn Capping
+        for col in self.num_cols:
+            self.capping_bounds_[col] = (X_fit[col].quantile(0.01), X_fit[col].quantile(0.99))
+            
+        # 5. One Hot Encode to learn columns
+        cat_to_encode = ['Occupation', 'Credit_Mix', 'Payment_of_Min_Amount']
+        X_fit = pd.get_dummies(X_fit, columns=[c for c in cat_to_encode if c in X_fit.columns], drop_first=self.drop_first, dtype=int)
+        
+        # Drop non-predictive columns
+        drop_for_model = ['Customer_ID', 'Month', 'Month_Num']
+        X_fit = X_fit.drop(columns=[c for c in drop_for_model if c in X_fit.columns], errors='ignore')
+        
+        # Drop VIF if needed
+        if self.drop_vif_features:
+            vif_drops = ['Credit_Mix_Good', 'Credit_Mix_Standard', 'Num_of_Loan']
+            X_fit = X_fit.drop(columns=[c for c in vif_drops if c in X_fit.columns], errors='ignore')
+            
+        # Save columns
+        self.trained_columns_ = X_fit.columns.tolist()
+        return self
+        
+    def transform(self, X):
+        X_trans = X.copy()
+        
+        # 1. Intra-group fill (Optimized using Cython ffill)
+        cols = self.num_cols + self.cat_cols
+        X_trans[cols] = X_trans.groupby('Customer_ID')[cols].ffill()
+        
+        # 2. Fallback
+        X_trans[self.num_cols] = X_trans[self.num_cols].fillna(self.global_medians_)
+        X_trans[self.cat_cols] = X_trans[self.cat_cols].fillna(self.global_modes_)
+        
+        # 3. Engineer Features
+        X_trans = self._engineer_features(X_trans)
+        
+        # 4. Capping
+        for col in self.num_cols:
+            if col in self.capping_bounds_:
+                lower, upper = self.capping_bounds_[col]
+                X_trans[col] = np.clip(X_trans[col], lower, upper)
+                
+        # 5. One Hot Encode
+        cat_to_encode = ['Occupation', 'Credit_Mix', 'Payment_of_Min_Amount']
+        X_trans = pd.get_dummies(X_trans, columns=[c for c in cat_to_encode if c in X_trans.columns], drop_first=self.drop_first, dtype=int)
+        
+        # Drop non-predictive columns
+        drop_for_model = ['Customer_ID', 'Month', 'Month_Num']
+        X_trans = X_trans.drop(columns=[c for c in drop_for_model if c in X_trans.columns], errors='ignore')
+        
+        # Drop VIF if needed
+        if self.drop_vif_features:
+            vif_drops = ['Credit_Mix_Good', 'Credit_Mix_Standard', 'Num_of_Loan']
+            X_trans = X_trans.drop(columns=[c for c in vif_drops if c in X_trans.columns], errors='ignore')
+        
+        # Reindex to match trained columns
+        X_trans = X_trans.reindex(columns=self.trained_columns_, fill_value=0)
+        
+        return X_trans
+        
+    def _engineer_features(self, df):
+        if 'Payment_Behaviour' in df.columns:
+            df['Payment_Behaviour'] = df['Payment_Behaviour'].replace('!@9#%8', 'Low_spent_Small_value_payments')
+            spent = df['Payment_Behaviour'].str.extract(r'(High|Low)_spent')
+            val = df['Payment_Behaviour'].str.extract(r'(Small|Medium|Large)_value_payments')
+            df['Spent_Level'] = spent[0].map({'Low': 0, 'High': 1}).fillna(0).astype(int)
+            df['Value_Payments'] = val[0].map({'Small': 1, 'Medium': 2, 'Large': 3}).fillna(1).astype(int)
+            df.drop(columns=['Payment_Behaviour'], inplace=True)
+            
+        if 'Type_of_Loan' in df.columns:
+            df['Type_of_Loan'] = df['Type_of_Loan'].astype(str).str.lower()
+            loan_types = ['auto', 'home equity', 'personal', 'mortgage', 'student', 'debt consolidation', 'payday']
+            for loan in loan_types:
+                col_name = f"loan_{loan.replace(' ', '_')}"
+                df[col_name] = df['Type_of_Loan'].str.contains(loan, na=False).astype(int)
+            df.drop(columns=['Type_of_Loan'], inplace=True)
+            
+        return df
 
-# Statistik global HANYA dari train set
-global_medians = train_df[num_cols].median()
-global_modes = train_df[cat_cols].mode().iloc[0]
+"""## Pisahkan fitur dan target (Tanpa Data Leakage)"""
 
-# Fallback untuk nasabah yang seluruh riwayatnya kosong
-train_df[num_cols] = train_df[num_cols].fillna(global_medians)
-train_df[cat_cols] = train_df[cat_cols].fillna(global_modes)
-
-test_df[num_cols] = test_df[num_cols].fillna(global_medians)
-test_df[cat_cols] = test_df[cat_cols].fillna(global_modes)
-
-"""# Feature Engineering"""
-
-def engineer_features(df):
-    df = df.copy()
-
-    # 1. Pecah Payment_Behaviour
-    df['Payment_Behaviour'] = df['Payment_Behaviour'].replace('!@9#%8', 'Low_spent_Small_value_payments')
-    df['Spent_Level'] = df['Payment_Behaviour'].str.extract(r'(High|Low)_spent')
-    df['Value_Payments'] = df['Payment_Behaviour'].str.extract(r'(Small|Medium|Large)_value_payments')
-
-    df['Spent_Level'] = df['Spent_Level'].map({'Low': 0, 'High': 1}).fillna(0).astype(int)
-    df['Value_Payments'] = df['Value_Payments'].map({'Small': 1, 'Medium': 2, 'Large': 3}).fillna(1).astype(int)
-    df.drop(columns=['Payment_Behaviour'], inplace=True)
-
-    # 2. Ekstrak Type_of_Loan
-    df['Type_of_Loan'] = df['Type_of_Loan'].astype(str).str.lower()
-    loan_types = ['auto', 'home equity', 'personal', 'mortgage', 'student', 'debt consolidation', 'payday']
-
-    for loan in loan_types:
-        col_name = f"loan_{loan.replace(' ', '_')}"
-        df[col_name] = df['Type_of_Loan'].str.contains(loan, na=False).astype(int)
-    df.drop(columns=['Type_of_Loan'], inplace=True)
-
-    return df
-
-train_df = engineer_features(train_df)
-test_df = engineer_features(test_df)
-
-print("Tahap 2 dan 3 Selesai.")
-print(f"Dimensi Train: {train_df.shape}")
-print(f"Dimensi Test: {test_df.shape}")
-
-"""# Winsorization (Capping Outlier)"""
-
-def get_capping_bounds(df, columns):
-    bounds = {}
-    for col in columns:
-        lower = df[col].quantile(0.01)
-        upper = df[col].quantile(0.99)
-        bounds[col] = (lower, upper)
-    return bounds
-
-# Hitung batas outlier HANYA dari train_df
-capping_bounds = get_capping_bounds(train_df, num_cols)
-
-def apply_capping(df, bounds):
-    df = df.copy()
-    for col, (lower, upper) in bounds.items():
-        df[col] = np.clip(df[col], lower, upper)
-    return df
-
-train_df = apply_capping(train_df, capping_bounds)
-test_df = apply_capping(test_df, capping_bounds)
-
-# Pilih fitur yang outlier-nya parah buat divisualisasikan
-fitur_viz = 'Annual_Income'
-
-# Tarik data 'Before' dari df mentah menggunakan index training, lalu bersihkan string-nya
-data_before = df.iloc[train_idx][fitur_viz].apply(clean_numeric_string).dropna()
-# Tarik data 'After' dari train_df yang sudah lewat fungsi apply_capping
-data_after = train_df[fitur_viz]
-
-# Bikin Canvas
-fig, axes = plt.subplots(1, 2, figsize=(14, 5))
-sns.set_theme(style="whitegrid")
-
-# Plot Kiri: Sebelum Capping
-sns.boxplot(y=data_before, ax=axes[0], color='lightcoral')
-axes[0].set_title(f'SEBELUM: Outlier Ekstrem pada {fitur_viz}', fontsize=13, fontweight='bold')
-axes[0].set_ylabel('Nilai Skala Data')
-
-# Plot Kanan: Sesudah Capping
-sns.boxplot(y=data_after, ax=axes[1], color='skyblue')
-axes[1].set_title(f'SESUDAH: Capping Persentil 1% - 99%', fontsize=13, fontweight='bold')
-axes[1].set_ylabel('')
-
-plt.tight_layout()
-plt.show()
-
-"""# Encoding & Scaling
-
-## Import Library
-"""
-
-from sklearn.preprocessing import StandardScaler
-
-"""## One-hot Encoding"""
-
-# One-Hot Encoding (drop_first=True krusial untuk Logistic Regression)
-cat_to_encode = ['Occupation', 'Credit_Mix', 'Payment_of_Min_Amount']
-train_df = pd.get_dummies(train_df, columns=cat_to_encode, drop_first=True, dtype=int)
-test_df = pd.get_dummies(test_df, columns=cat_to_encode, drop_first=True, dtype=int)
-
-# Pastikan dimensi Train dan Test sama persis (jaga-jaga jika ada kategori yang absen di test_df)
-train_cols = train_df.columns
-test_df = test_df.reindex(columns=train_cols, fill_value=0)
-
-"""## Pisahkan fitur dan target."""
-
-# Buang kolom non-prediktif yang tersisa.
-drop_for_model = ['Customer_ID', 'Month', target_col]
-X_train = train_df.drop(columns=drop_for_model)
+X_train = train_df.drop(columns=[target_col])
 y_train = train_df[target_col].astype(int)
 
-X_test = test_df.drop(columns=drop_for_model)
+X_test = test_df.drop(columns=[target_col])
 y_test = test_df[target_col].astype(int)
 
 """## Cek Multikolinearitas"""
@@ -350,35 +354,35 @@ def calc_vif(X):
 
     return vif_data.sort_values(by="VIF", ascending=False)
 
-# Panggil fungsi pada X_train mentah (pastikan sudah jadi float seperti yang dibahas sebelumnya)
+# Panggil fungsi pada X_train mentah menggunakan wrangler sementara
 print("Menghitung VIF untuk mengecek tumpang tindih fitur...")
-vif_df = calc_vif(X_train.astype(float))
+wrangler_vif_check = CreditScoreDataWrangler(num_cols, cat_cols, drop_first=True, drop_vif_features=False)
+X_train_vif_check = wrangler_vif_check.fit_transform(X_train)
+
+vif_df = calc_vif(X_train_vif_check.astype(float))
 print("\nTop 10 Fitur dengan VIF Tertinggi:")
 print(vif_df.head(10))
 
 """Credit mix good hampir menyentuh 10. Ini membuktikan bahwa status "Good" pada fitur Credit_Mix hampir bisa diprediksi secara linear sempurna oleh kombinasi fitur numerik lainnya terutama Outstanding_Debt, Interest_Rate, dan Num_of_Delayed_Payment. Fitur ini redundan karena informasinya sudah bisa didapat oleh variabel finansial lain. Dampaknya, koefisien variabel ini menjadi sangat tidak stabil dan rentan berubah drastis hanya karena sedikit perubahan pada data training.
 
-DROP 'Credit_Mix_Good', 'Credit_Mix_Standard', 'Num_of_Loan'
+DROP 'Credit_Mix_Good', 'Credit_Mix_Standard', 'Num_of_Loan' HANYA pada set Linear
 """
 
-X_train_clean = pd.DataFrame(X_train, columns=X_train.columns).drop(columns=['Credit_Mix_Good', 'Credit_Mix_Standard', 'Num_of_Loan'])
-X_test_clean = pd.DataFrame(X_test, columns=X_test.columns).drop(columns=['Credit_Mix_Good', 'Credit_Mix_Standard', 'Num_of_Loan'])
-
-# Konversi kembali ke array agar siap masuk ke Logistic Regression
-X_train_final = X_train_clean.values
-X_test_final = X_test_clean.values
+wrangler_lin = CreditScoreDataWrangler(num_cols, cat_cols, drop_first=True, drop_vif_features=True)
+X_train_clean_lin = wrangler_lin.fit_transform(X_train)
+X_test_clean_lin = wrangler_lin.transform(X_test)
 
 print("Menghitung VIF setelah drop")
-vif_df = calc_vif(pd.DataFrame(X_train_clean, columns=X_train_clean.columns))
+vif_df = calc_vif(pd.DataFrame(X_train_clean_lin, columns=X_train_clean_lin.columns))
 print("\nTop 10 Fitur dengan VIF Tertinggi:")
 print(vif_df.head(10))
 
 import matplotlib.pyplot as plt
 import seaborn as sns
 
-# Ambil Top 5 VIF Sebelum dan Sesudah menggunakan fungsi calc_vif buatan lu
-vif_sebelum = calc_vif(X_train.astype(float)).head(5)
-vif_sesudah = calc_vif(pd.DataFrame(X_train_clean, columns=X_train_clean.columns)).head(5)
+# Ambil Top 5 VIF Sebelum dan Sesudah
+vif_sebelum = calc_vif(X_train_vif_check.astype(float)).head(5)
+vif_sesudah = calc_vif(pd.DataFrame(X_train_clean_lin, columns=X_train_clean_lin.columns)).head(5)
 
 # Bikin Canvas
 fig, axes = plt.subplots(1, 2, figsize=(16, 6))
@@ -483,7 +487,12 @@ sgkf = StratifiedGroupKFold(
 ### Pipeline
 """
 
-logreg_pipeline = Pipeline([
+from imblearn.pipeline import Pipeline as ImbPipeline
+from imblearn.over_sampling import RandomOverSampler
+from sklearn.preprocessing import StandardScaler
+
+logreg_pipeline = ImbPipeline([
+    ('wrangler', CreditScoreDataWrangler(num_cols, cat_cols, drop_first=True, drop_vif_features=True)),
     ('scaler', StandardScaler()),
     ('classifier', LogisticRegression(multi_class='multinomial', max_iter=2000, random_state=42))
 ])
@@ -512,7 +521,7 @@ logreg_search = RandomizedSearchCV(
 
 print("Melatih Model Logistic Regression...")
 logreg_search.fit(
-    X_train_clean,
+    X_train,
     y_train,
     groups=groups
 )
@@ -532,7 +541,7 @@ best_logreg_model = logreg_search.best_estimator_
 
 """### EVALUASI MODEL PADA TEST SET"""
 
-evaluate_and_log_model("Logistic Regression", best_logreg_model, X_test_clean, y_test)
+evaluate_and_log_model("Logistic Regression", best_logreg_model, X_test, y_test)
 
 """## Training Model Random Forest"""
 
@@ -551,7 +560,8 @@ from sklearn.metrics import (
 """### RF Pipeline"""
 
 # RF tidak wajib di-scale, tapi kita masukkan ke Pipeline agar konsisten
-rf_pipeline = Pipeline([
+rf_pipeline = ImbPipeline([
+    ('wrangler', CreditScoreDataWrangler(num_cols, cat_cols, drop_first=False, drop_vif_features=False)),
     ('classifier', RandomForestClassifier(n_estimators=300, random_state=42, n_jobs=2))
 ])
 
@@ -570,12 +580,12 @@ rf_search = RandomizedSearchCV(
 """### latih model"""
 
 print("Melatih Random Forest...")
-rf_search.fit(X_train_clean, y_train, groups=groups)
+rf_search.fit(X_train, y_train, groups=groups)
 best_rf = rf_search.best_estimator_
 
 """### Evaluasi Model"""
 
-evaluate_and_log_model("Random Forest", best_rf, X_test_clean, y_test)
+evaluate_and_log_model("Random Forest", best_rf, X_test, y_test)
 
 """## Training Model XGBOOST"""
 
@@ -585,7 +595,9 @@ from sklearn.utils.class_weight import compute_sample_weight
 """### XGBoost Pipeline"""
 
 # XGBoost tidak wajib di-scale, kita bungkus langsung ke Pipeline agar terstruktur
-xgb_pipeline = Pipeline([
+xgb_pipeline = ImbPipeline([
+    ('wrangler', CreditScoreDataWrangler(num_cols, cat_cols, drop_first=False, drop_vif_features=False)),
+    ('sampler', RandomOverSampler(random_state=42)),
     ('classifier', xgb.XGBClassifier(
         objective='multi:softprob',
         eval_metric='mlogloss',
@@ -617,18 +629,11 @@ xgb_search = RandomizedSearchCV(
     verbose=1
 )
 
-# 1. Hitung bobot sampel untuk memaksa XGBoost peduli pada kelas minoritas (Good & Poor)
-sample_weights = compute_sample_weight(class_weight='balanced', y=y_train)
-
-"""### Training Model"""
-
 print("Melatih XGBoost...")
-# Cara menyuntikkan sample_weight ke dalam Pipeline saat fit
 xgb_search.fit(
-    X_train_clean,
+    X_train,
     y_train,
-    groups=groups,
-    classifier__sample_weight=sample_weights
+    groups=groups
 )
 
 print("Best Parameters:")
@@ -642,7 +647,7 @@ best_xgb = xgb_search.best_estimator_
 """### Evaluasi Model"""
 
 # Evaluasi
-evaluate_and_log_model("XGBoost", best_xgb, X_test_clean, y_test)
+evaluate_and_log_model("XGBoost", best_xgb, X_test, y_test)
 
 """# Comparison Result"""
 
@@ -668,7 +673,7 @@ from sklearn.model_selection import learning_curve
 # Using best_xgb
 # Note: we omit sample_weight here because learning_curve changes subset sizes dynamically
 train_sizes_lc, train_scores_lc, test_scores_lc = learning_curve(
-    best_xgb, X_train_clean, y_train, cv=sgkf, groups=groups, n_jobs=-1, 
+    best_xgb, X_train, y_train, cv=sgkf, groups=groups, n_jobs=-1, 
     scoring='f1_macro', train_sizes=np.linspace(0.1, 1.0, 5)
 )
 
@@ -704,13 +709,14 @@ try:
     
     # 1. Built-in XGBoost Feature Importance
     xgb_model = best_xgb.named_steps['classifier']
+    wrangler = best_xgb.named_steps['wrangler']
     feature_importances = xgb_model.feature_importances_
     
     plt.figure(figsize=(12, 8))
     indices = np.argsort(feature_importances)[::-1][:20] # Top 20 features
     plt.title("Top 20 Feature Importances (XGBoost Built-in)")
     plt.bar(range(20), feature_importances[indices], align="center")
-    plt.xticks(range(20), X_train_clean.columns[indices], rotation=90)
+    plt.xticks(range(20), np.array(wrangler.trained_columns_)[indices], rotation=90)
     plt.xlim([-1, 20])
     plt.tight_layout()
     plt.savefig('feature_importance_xgb.png')
@@ -718,12 +724,13 @@ try:
     
     # 2. SHAP Values
     print("Calculating SHAP values (taking a sample of 1000 to save time)...")
+    X_test_processed = wrangler.transform(X_test)
     explainer = shap.TreeExplainer(xgb_model)
-    X_test_sample = shap.sample(X_test_clean, 1000)
+    X_test_sample = shap.sample(X_test_processed, 1000)
     shap_values = explainer.shap_values(X_test_sample)
     
     plt.figure()
-    shap.summary_plot(shap_values, X_test_sample, feature_names=X_test_clean.columns, show=False)
+    shap.summary_plot(shap_values, X_test_sample, feature_names=X_test_processed.columns, show=False)
     plt.savefig('shap_summary_xgb.png', bbox_inches='tight')
     plt.show()
 except ImportError:
@@ -736,10 +743,7 @@ print("\n=== EXPORTING MODEL ARTIFACTS ===")
 import joblib
 
 export_dict = {
-    'model': best_xgb,
-    'global_medians': global_medians,
-    'global_modes': global_modes,
-    'features': X_train_clean.columns.tolist()
+    'model': best_xgb
 }
 
 artifact_filename = 'credit_score_model_artifacts.pkl'
@@ -747,109 +751,23 @@ joblib.dump(export_dict, artifact_filename)
 print(f"Model and artifacts exported successfully to '{artifact_filename}'")
 
 # ==========================================
-# 9. INFERENCE PIPELINE SCRIPTING
+# 9. AUTO-DOWNLOAD FOR GOOGLE COLAB
 # ==========================================
-print("\n=== INFERENCE PIPELINE DEFINED ===")
-
-class CreditScorePredictor:
-    def __init__(self, artifact_path='credit_score_model_artifacts.pkl'):
-        import joblib
-        artifacts = joblib.load(artifact_path)
-        self.model = artifacts['model']
-        self.global_medians = artifacts['global_medians']
-        self.global_modes = artifacts['global_modes']
-        self.features = artifacts['features']
+try:
+    from google.colab import files
+    print("\n[Google Colab Terdeteksi] Mengunduh otomatis file model dan visualisasi ke komputer Anda...")
+    
+    # Download file pickle
+    files.download(artifact_filename)
+    
+    # Download file gambar (abaikan jika tidak ada/error)
+    import os
+    if os.path.exists('learning_curve_xgb.png'):
+        files.download('learning_curve_xgb.png')
+    if os.path.exists('feature_importance_xgb.png'):
+        files.download('feature_importance_xgb.png')
+    if os.path.exists('shap_summary_xgb.png'):
+        files.download('shap_summary_xgb.png')
         
-        self.class_mapping = {0: 'Poor', 1: 'Standard', 2: 'Good'}
-        
-    @staticmethod
-    def clean_numeric_string(x):
-        import pandas as pd
-        import numpy as np
-        import re
-        if pd.isna(x): return np.nan
-        if isinstance(x, (int, float)): return float(x)
-        cleaned = re.sub(r'[^0-9.\-]', '', str(x))
-        if cleaned == '' or cleaned == '-': return np.nan
-        try:
-            return float(cleaned)
-        except ValueError:
-            return np.nan
-
-    @staticmethod
-    def parse_credit_history(x):
-        import pandas as pd
-        import numpy as np
-        import re
-        if pd.isna(x): return np.nan
-        match = re.search(r'(\d+)\s*Years\s*and\s*(\d+)\s*Months', str(x), re.IGNORECASE)
-        if match:
-            return int(match.group(1)) * 12 + int(match.group(2))
-        return np.nan
-
-    def preprocess(self, input_data):
-        import pandas as pd
-        
-        if isinstance(input_data, dict):
-            df = pd.DataFrame([input_data])
-        else:
-            df = pd.DataFrame(input_data)
-            
-        # 1. Clean and Impute
-        for col, median_val in self.global_medians.items():
-            if col in df.columns:
-                if col == 'Credit_History_Age':
-                    df[col] = df[col].apply(self.parse_credit_history)
-                else:
-                    df[col] = df[col].apply(self.clean_numeric_string)
-                df[col] = df[col].fillna(median_val)
-                
-        for col, mode_val in self.global_modes.items():
-            if col in df.columns:
-                df[col] = df[col].fillna(mode_val)
-                
-        # 2. Feature Engineering
-        if 'Payment_Behaviour' in df.columns:
-            df['Payment_Behaviour'] = df['Payment_Behaviour'].replace('!@9#%8', 'Low_spent_Small_value_payments')
-            extracted_spent = df['Payment_Behaviour'].str.extract(r'(High|Low)_spent')
-            extracted_val = df['Payment_Behaviour'].str.extract(r'(Small|Medium|Large)_value_payments')
-            
-            df['Spent_Level'] = extracted_spent[0] if not extracted_spent.empty else 'Low'
-            df['Value_Payments'] = extracted_val[0] if not extracted_val.empty else 'Small'
-            
-            df['Spent_Level'] = df['Spent_Level'].map({'Low': 0, 'High': 1}).fillna(0).astype(int)
-            df['Value_Payments'] = df['Value_Payments'].map({'Small': 1, 'Medium': 2, 'Large': 3}).fillna(1).astype(int)
-            df = df.drop(columns=['Payment_Behaviour'], errors='ignore')
-            
-        if 'Type_of_Loan' in df.columns:
-            df['Type_of_Loan'] = df['Type_of_Loan'].astype(str).str.lower()
-            loan_types = ['auto', 'home equity', 'personal', 'mortgage', 'student', 'debt consolidation', 'payday']
-            for loan in loan_types:
-                col_name = f"loan_{loan.replace(' ', '_')}"
-                df[col_name] = df['Type_of_Loan'].str.contains(loan, na=False).astype(int)
-            df = df.drop(columns=['Type_of_Loan'], errors='ignore')
-            
-        # 3. Encoding Categoricals
-        cat_to_encode = ['Occupation', 'Credit_Mix', 'Payment_of_Min_Amount']
-        df = pd.get_dummies(df, columns=[c for c in cat_to_encode if c in df.columns])
-        
-        # 4. Reindex to match trained features
-        df_final = df.reindex(columns=self.features, fill_value=0)
-        
-        return df_final
-        
-    def predict(self, input_data):
-        import numpy as np
-        
-        df_processed = self.preprocess(input_data)
-        probs = self.model.predict_proba(df_processed)[0]
-        pred_class_idx = np.argmax(probs)
-        
-        return {
-            'predicted_class': self.class_mapping[pred_class_idx],
-            'probabilities': {
-                'Poor': float(probs[0]),
-                'Standard': float(probs[1]),
-                'Good': float(probs[2])
-            }
-        }
+except ImportError:
+    print("\n(Bukan environment Google Colab, file tersimpan secara lokal di direktori saat ini)")
