@@ -1,108 +1,125 @@
-# 🏦 Credit Score Classification - Machine Learning Pipeline
+# 🏦 Credit Risk Classification: Anti-Leakage Pipeline & Risk-Averse Deployment
 
-Proyek ini adalah implementasi *Machine Learning* untuk mengklasifikasikan tingkat risiko kredit (*Credit Score*) nasabah ke dalam tiga kategori: **Poor (0), Standard (1), dan Good (2)**. 
+A production-ready Machine Learning pipeline to classify customer credit risk into three categories: **Poor**, **Standard**, and **Good**. 
 
-Proyek ini dibangun menggunakan pendekatan *Data Science* yang ketat, berfokus pada penanganan data panel (longitudinal), mitigasi ketimpangan kelas (*class imbalance*), dan pencegahan kebocoran data (*data leakage*) menggunakan skema validasi berbasis grup.
+This repository focuses on handling longitudinal panel data, mitigating severe class imbalance, preventing data leakage via group-based validation, and deploying a risk-averse inference model.
 
----
-
-## 🎯 Objektif Bisnis & Teknis
-* **Bisnis:** Membantu institusi keuangan memprediksi kelayakan kredit nasabah secara akurat guna menekan angka *Non-Performing Loan* (kredit macet) tanpa kehilangan potensi dari nasabah yang kooperatif.
-* **Teknis:** Mengembangkan *pipeline* pemrosesan data yang kebal terhadap kebocoran fitur historis bulanan dan membandingkan algoritma klasifikasi untuk menemukan performa makro terbaik.
-
----
-
-## 📊 Dataset
-* **Sumber:** Data mentah terdiri dari sekitar 100.000 entri catatan perilaku finansial dengan 28 atribut (pendapatan, jumlah pinjaman, keterlambatan bayar, dll).
-* **Karakteristik Utama:** - **Data Panel:** Satu nasabah (`Customer_ID`) memiliki beberapa baris data historis untuk bulan yang berbeda.
-  - **Class Imbalance:** Kelas target didominasi oleh kelas *Standard* (53%), *Poor* (29%), dan *Good* (18%).
+[![Streamlit App](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://credit-score-classification-shap.streamlit.app/)
+![Python](https://img.shields.io/badge/Python-3.10%2B-blue)
+![Scikit-Learn](https://img.shields.io/badge/Scikit--Learn-1.3%2B-orange)
+![XGBoost](https://img.shields.io/badge/XGBoost-2.0%2B-green)
 
 ---
 
-## ⚙️ Data Preprocessing & Feature Engineering
-Kami menerapkan serangkaian langkah *cleaning* dan ekstraksi fitur:
-1. **Pembersihan Logika & Regex:** Mengekstrak angka dari nilai *string* yang kotor (misal pada fitur `Credit_History_Age`) dan membatasi anomali logika (*hardcoding limits*) seperti batas umur atau suku bunga negatif.
-2. **Intra-group Imputation:** Mengisi *missing values* (`NaN`) menggunakan *Forward-fill* dan *Backward-fill* khusus di dalam ruang lingkup `Customer_ID` yang sama untuk menjaga keaslian jejak historis keuangan tiap individu.
-3. **Winsorization:** Melakukan *capping* pada fitur numerik di kuantil 1% dan 99% untuk meredam pencilan (*outlier*) ekstrem.
-4. **Dekomposisi Fitur:** Memecah variabel kompleks seperti tipe pinjaman (`Type_of_Loan`) menjadi *multi-label biner* dan memparsing data `Payment_Behaviour`.
-5. **Reduksi Multikolinearitas (VIF):** Menghapus fitur redundan dan saling tumpang tindih (VIF > 10) untuk menjaga stabilitas model linear.
+## 🎯 Business & Engineering Objectives
+* **Business Intent:** Assist financial institutions in accurately predicting borrower creditworthiness to minimize **Non-Performing Loans (NPL)** without rejecting qualified applicants.
+* **Engineering Focus:** Build an architecture impervious to longitudinal data leakage and enforce **Risk-Averse Inference** at the deployment layer to protect against False Positives in high-risk categories.
 
 ---
 
-## 🛡️ Strategi Validasi Silang (Anti-Leakage)
-Karena dataset memiliki karakteristik jejak bulan nasabah, pembagian *Train-Test Split* secara acak akan memicu **Data Leakage** (kebocoran data). Model akan menghafal nasabah yang sama dari bulan yang berbeda. Untuk mencegahnya, kami menggunakan:
-
-* **GroupShuffleSplit:** Mengunci 20% populasi *Customer_ID* untuk dijadikan Data Uji (*Test Set*). Model tidak akan pernah melihat data historis dari nasabah ini selama proses pelatihan.
-* **StratifiedGroupKFold:** Skema *Cross-Validation* (CV) 5-Lipatan yang mengunci seluruh baris data individu agar tidak menyeberang ke fold evaluasi, sekaligus menjaga proporsi kelas target (Poor, Standard, Good) agar seimbang di setiap fold.
-
----
-
-## 🧠 Pemodelan & Hyperparameter Tuning
-Kami melatih dan mengevaluasi tiga algoritma dengan mekanisme penalti kelas untuk mengatasi data yang timpang:
-
-1. **Logistic Regression (Baseline Model):**
-   - Menggunakan parameter `class_weight='balanced'`.
-   - Cepat dilatih dan memberikan batasan keputusan linear dasar.
-2. **Random Forest (Ensemble Bagging):**
-   - Menggunakan parameter `class_weight='balanced'`.
-   - Mengatasi non-linearitas dan menangkap interaksi antar-fitur secara otomatis.
-3. **XGBoost Classifier (Advanced Ensemble Boosting):**
-   - Diimplementasikan di dalam *Scikit-Learn Pipeline*.
-   - Menerapkan injeksi `sample_weight` berbasis fungsi `compute_sample_weight` agar algoritma peka terhadap nasabah kelas minoritas.
-   - Dioptimasi menggunakan **RandomizedSearchCV** untuk mencari kombinasi *hyperparameter* terbaik (`n_estimators`, `max_depth`, `learning_rate`, dll).
+## 📊 Dataset & The Data Leakage Trap
+* **Source:** ~100,000 credit behavior records featuring 28 raw attributes.
+* **Longitudinal Structure:** Multiple monthly records exist per customer (`Customer_ID`). Random train-test splits cause severe **Data Leakage** by letting models memorize customer identities across time periods.
+* **Class Imbalance:** Target distribution is heavily skewed toward **Standard** (53%) and **Poor** (29%), leaving **Good** as a critical minority class (18%).
 
 ---
 
-## 🏆 Hasil Eksperimen & Evaluasi Model
+## ⚙️ Modular Engineering Pipeline
 
-Setelah melewati proses validasi dan dievaluasi secara murni pada data uji akhir (*Test Set*), berikut adalah hasil performa dari ketiga algoritma tersebut. Fokus utama evaluasi ada pada **F1-Score (Macro)**.
+To enforce strict isolation between training and inference data, all preprocessing logic is encapsulated inside a custom Scikit-Learn transformer (`CreditScoreDataWrangler`) coupled with `ImbPipeline`:
 
-### 1. Tabel Komparasi Performa (Test Set)
+1. **Intra-group Imputation:** Missing values (`NaN`) are imputed using forward/backward filling strictly isolated within each `Customer_ID` group.
+2. **Robust Capping (Winsorization):** Numerical outliers are capped at the 1st and 99th percentiles to stabilize model training.
+3. **Custom Encoding & Parsing:** Dirty string attributes (e.g., `Credit_History_Age`) are sanitized via regex extractions.
+4. **Resampling in Pipeline:** `RandomOverSampler` is nested exclusively within Cross-Validation folds to prevent oversampling leakage into evaluation sets.
 
-| Algoritma | Accuracy | Precision (Macro) | Recall (Macro) | F1-Score (Macro) |
+```python
+pipeline = ImbPipeline([
+    ('wrangler', CreditScoreDataWrangler()),
+    ('preprocessor', ColumnTransformer(...)),
+    ('sampler', RandomOverSampler(random_state=42)),
+    ('classifier', XGBClassifier(n_estimators=200, random_state=42))
+])
+```
+
+---
+
+## 🛡️ Anti-Leakage Validation Strategy
+* **GroupShuffleSplit:** Holds out 20% of unique `Customer_ID`s exclusively for final testing.
+* **StratifiedGroupKFold:** Executes 5-fold cross-validation that locks individual customer history to single folds while preserving target class proportions.
+
+---
+
+## 🏆 Model Evaluation & Performance
+
+Evaluated on 20,000 isolated test samples (Test Set):
+
+| Algorithm | Accuracy | Precision (Macro) | Recall (Macro) | F1-Score (Macro) |
 | :--- | :---: | :---: | :---: | :---: |
 | **Logistic Regression (Baseline)** | 0.61 | 0.61 | 0.67 | 0.61 |
-| **Random Forest (Tuned)** | 0.67 | 0.66 | 0.71 | 0.66 |
-| **XGBoost (Tuned)** | **0.68** | **0.66** | **0.71** | **0.67** |
+| **Random Forest** | 0.69 | 0.67 | 0.73 | 0.68 |
+| **XGBoost (Best Model)** | **0.70** | **0.68** | **0.73** | **0.69** |
 
-### 2. Analisis Kinerja
-* **Efektivitas Penanganan Imbalance:** Penggunaan teknik pembobotan kelas terbukti berhasil. Seluruh model mencetak skor *Macro Recall* yang memuaskan (0.67 - 0.71), menandakan model mampu mengenali kelas minoritas (*Good* dan *Poor*) dengan baik dan tidak sekadar menebak kelas mayoritas secara buta.
-* **Superioritas Algoritma Non-Linear:** XGBoost keluar sebagai model terbaik dengan keseimbangan performa tertinggi. Kemampuannya memetakan interaksi rumit antar-fitur finansial sukses mendongkrak ketepatan prediksi kelas *Standard*, sesuatu yang sulit diselesaikan oleh model linear.
-
-### 3. Visualisasi Evaluasi Model Terbaik (XGBoost)
-
-<div align="center">
-  <img src="images/confusion_matrix_xgb.png" alt="XGBoost Confusion Matrix" width="45%">
-  <img src="images/learning_curve_xgb.png" alt="XGBoost Learning Curve" width="45%">
-</div>
-
-*(Kiri: Confusion Matrix XGBoost pada Test Set. Kanan: Learning Curve yang membuktikan model mampu melakukan konvergensi dan terhindar dari overfitting parah berkat skema validasi berbasis grup).*
+### Key Performance Insights
+* **Minority Sensitivity:** XGBoost paired with `ImbPipeline` achieves high sensitivity on critical minority classes (**0.81 Recall for Good**, **0.76 Recall for Poor**).
+* **Precision Boundary:** Reaches **83% Precision** when predicting the majority *Standard* class.
 
 ---
 
-## 🚀 Cara Menjalankan Kode (How to Run)
+## 🔍 Model Interpretability (SHAP & Feature Importance)
+Decision logic is audited using SHAP values and tree feature importances:
+* **Primary Splitters:** Macro financial summaries (`Credit_Mix_Good`, `Credit_Mix_Standard`, `Payment_of_Min_Amount_No`) dominate tree splits over raw numerical figures.
+* **Interaction Effects:** SHAP interaction values reveal non-linear relationships between `Annual_Income` and `Monthly_Inhand_Salary` that linear baselines fail to capture.
 
-1. Clone repositori ini:
+---
+
+## 🚀 Deployment & Risk-Averse Inference Logic
+
+The final pipeline is exported as a serialized artifact and deployed on **Streamlit Cloud**. To mitigate credit default risk resulting from False Positives in the *Good* class, an explicit **Risk-Averse Override** is executed on raw prediction probabilities:
+
+```python
+# Inference Risk Mitigator
+raw_probs = model.predict_proba(X_input)[0]  # [Poor, Standard, Good]
+
+if raw_probs[0] >= 0.35:
+    final_prediction = "Poor"  # Force high-risk classification
+else:
+    final_prediction = class_labels[np.argmax(raw_probs)]
+```
+
+* **Interactive Demo:** [Credit Risk Classifier Web App](https://credit-score-classification-shap.streamlit.app/)
+
+---
+
+## 💻 How to Run Locally
+
+1. **Clone Repository:**
    ```bash
    git clone [https://github.com/ardavv/credit-score-classification.git](https://github.com/ardavv/credit-score-classification.git)
    cd credit-score-classification
    ```
-2. Pastikan dependensi lingkungan Python sudah ter-install:
+
+2. **Install Dependencies:**
    ```bash
    pip install -r requirements.txt
    ```
-3. Buka dan jalankan Jupyter Notebook:
+
+3. **Run Streamlit Application:**
+   ```bash
+   streamlit run app.py
+   ```
+
+4. **Run Training & Analysis Notebook:**
    ```bash
    jupyter notebook ML_CREDITSCORE_CLASSIFICATION.ipynb
    ```
-*(Catatan: Dataset akan diunduh secara otomatis via `kagglehub` saat mengeksekusi cell pertama di dalam notebook).*
 
 ---
 
-## 👥 Tim Pengembang (Kelompok 6)
+## 👥 Development Team
 * **Arya Davi Sulaiman** - 2310511064
 * **Andrew J P Siagian** - 2310511068
 * **Muhammad Fahmi Idrus** - 2310511079
 * **Juan Carlo Binsar P** - 2310511087
 
-*Program Studi Informatika - Universitas Pembangunan Nasional "Veteran" Jakarta (UPNVJ)*
+*Informatics Program - Universitas Pembangunan Nasional "Veteran" Jakarta (UPNVJ)*
