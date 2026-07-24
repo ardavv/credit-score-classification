@@ -10,8 +10,10 @@ st.write("Predict whether a customer's credit score is **Poor**, **Standard**, o
 
 @st.cache_resource
 def load_predictor():
-    if os.path.exists('credit_score_model_artifacts.pkl'):
-        return CreditScorePredictor('credit_score_model_artifacts.pkl')
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    model_path = os.path.join(base_dir, '../models/credit_score_model_artifacts.pkl')
+    if os.path.exists(model_path):
+        return CreditScorePredictor()
     return None
 
 predictor = load_predictor()
