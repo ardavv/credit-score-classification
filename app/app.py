@@ -132,5 +132,24 @@ if submitted:
             if result['risk_averse_applied'] and predicted_class != highest_prob_class:
                 st.warning(f"**Note:** The raw model favored '{highest_prob_class}', but the strict **Risk-Averse threshold** flagged this profile as '{predicted_class}' to mitigate financial risk.")
                 
+            st.divider()
+            with st.expander("🔍 Apa yang membuat AI memutuskan ini? (Model Explainability)"):
+                st.write("Grafik di bawah ini menunjukkan **Top 7 Faktor** (secara global) yang paling diperhatikan oleh model AI saat menilai skor kredit nasabah:")
+                
+                importances_df = predictor.get_feature_importances(top_n=7)
+                if importances_df is not None:
+                    import matplotlib.pyplot as plt
+                    import seaborn as sns
+                    
+                    fig, ax = plt.subplots(figsize=(8, 4))
+                    sns.barplot(data=importances_df, x='Importance', y='Feature', ax=ax, hue='Feature', palette='viridis', legend=False)
+                    ax.set_title('Top 7 Faktor Paling Berpengaruh', fontweight='bold')
+                    ax.set_xlabel('Tingkat Kepentingan (Importance Score)')
+                    ax.set_ylabel('')
+                    st.pyplot(fig)
+                    st.caption("Semakin panjang bar-nya, semakin krusial faktor tersebut di mata algoritma Machine Learning.")
+                else:
+                    st.info("Visualisasi fitur belum didukung untuk arsitektur model ini.")
+                    
         except Exception as e:
             st.error(f"An error occurred during prediction: {e}")

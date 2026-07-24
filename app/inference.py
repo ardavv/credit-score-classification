@@ -166,3 +166,27 @@ class CreditScorePredictor:
             },
             'risk_averse_applied': risk_averse
         }
+
+    def get_feature_importances(self, top_n=10):
+        """Extracts the top N global feature importances from the trained model."""
+        try:
+            wrangler = self.model.named_steps['wrangler']
+            classifier = self.model.named_steps['classifier']
+            
+            # Pastikan model memiliki feature_importances_ (RF atau XGBoost)
+            if hasattr(classifier, 'feature_importances_'):
+                importances = classifier.feature_importances_
+                features = wrangler.trained_columns_
+                
+                feat_imp_df = pd.DataFrame({
+                    'Feature': features,
+                    'Importance': importances
+                })
+                
+                # Sort dari yang paling penting
+                feat_imp_df = feat_imp_df.sort_values(by='Importance', ascending=False).head(top_n)
+                return feat_imp_df
+            else:
+                return None
+        except Exception:
+            return None
