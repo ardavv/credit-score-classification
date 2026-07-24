@@ -22,3 +22,7 @@ data/raw/*.txt
 .idea/
 .DS_Store
 Thumbs.db
+
+# Laporan Privat
+docs/
+/docs
